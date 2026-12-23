@@ -60,6 +60,8 @@ var (
 	ErrUpstreamProtocol = errors.New("asr: upstream protocol error")
 	// ErrSessionClosed indicates an operation was attempted after the stream session closed.
 	ErrSessionClosed = errors.New("asr: stream session closed")
+	// ErrClientClosed indicates an operation was attempted after the upstream client closed.
+	ErrClientClosed = errors.New("asr: upstream client closed")
 )
 
 // StreamParams carries immutable, resolved parameters for a single streaming ASR session.
@@ -122,42 +124,54 @@ type StartMeta struct {
 
 // StreamSession represents an exclusive, active upstream streaming ASR session.
 //
-// Concurrency and ownership:
+// Lifecycle, concurrency, and terminal guarantees:
 //   - WriteAudio and FinishInput must be called sequentially by a single writer goroutine.
-//   - Events may be read concurrently by a separate reader goroutine.
-//   - Close is idempotent and safe to call concurrently from any goroutine.
-//   - The implementation owns the Events channel and closes it once no more events will arrive.
-//   - On normal completion, StreamFinished is sent on Events before closing, and Err returns nil.
-//   - On error or cancellation, Events is closed without StreamFinished, and Err returns a non-nil error.
+//   - Events always returns the same non-nil channel and must be consumed by a single reader goroutine.
+//   - Close is idempotent, safe to call concurrently from any goroutine, unblocks any pending
+//     WriteAudio/FinishInput/reader goroutine even if nobody is reading Events, and releases
+//     underlying network resources.
+//   - Normal completion: after FinishInput succeeds and upstream confirms drain, the session emits
+//     exactly one StreamFinished as the final event before closing Events, and Err() returns nil.
+//   - Abnormal termination (upstream error, transport EOF before finish, or Close() before finish):
+//     Events is closed without sending StreamFinished, and Err() returns a stable non-nil error
+//     (ErrSessionClosed if terminated via Close()).
+//   - Calling Err() before Events is closed returns nil; once Events is closed, Err() is stable
+//     and safe to call concurrently.
 type StreamSession interface {
 	// WriteAudio sends one ordered audio chunk to upstream.
-	// Blocks until written, ctx is canceled, or the session closes.
-	// Returns ErrSessionClosed if called after FinishInput or Close.
+	// Blocks until the frame is written to the transport, ctx is canceled, or the session closes.
+	// Returns ErrSessionClosed if called after FinishInput or Close. Any transport write error
+	// is terminal for the session.
 	WriteAudio(ctx context.Context, chunk AudioChunk) error
 
-	// FinishInput signals that no further audio will be sent and asks upstream to
-	// drain and finalize any pending audio. It does not close the receive path;
-	// callers must keep reading Events until the channel closes.
+	// FinishInput sends the protocol-specific end-of-input frame to upstream (e.g. session.finish
+	// or finish-task) and returns once that frame is sent (it does NOT wait for StreamFinished).
+	// Subsequent calls to WriteAudio or FinishInput return ErrSessionClosed.
+	// Callers must keep draining Events until closed to receive remaining FinalSegments and StreamFinished.
 	FinishInput(ctx context.Context) error
 
-	// Events returns the read-only event stream owned by the session.
+	// Events returns the read-only event stream owned and closed by the session.
 	Events() <-chan StreamEvent
 
-	// Err reports the terminal error after Events is closed. Calling Err before
-	// Events is closed returns nil.
+	// Err reports the terminal error after Events is closed (nil on normal StreamFinished completion).
 	Err() error
 
-	// Close aborts any remaining work, unblocks pending operations, and releases
-	// underlying network resources. Safe to call multiple times.
+	// Close aborts any remaining work, unblocks pending operations, and releases resources.
+	// Idempotent; subsequent calls return nil.
 	Close() error
 }
 
 // Streamer creates ready-to-write upstream streaming ASR sessions.
 type Streamer interface {
 	// StartStream dials/claims and initializes an upstream session for req.
-	// On nil error, the returned StreamSession is immediately ready for WriteAudio.
-	// On error, no background goroutines or connections are leaked.
-	// Safe for concurrent use across independent dictations.
+	//
+	// Context scoping:
+	//   - ctx governs ONLY the dial and protocol initialization phase. Canceling ctx after
+	//     StartStream returns nil MUST NOT terminate the returned StreamSession.
+	//   - req is the authoritative resolved parameter snapshot (including req.Protocol);
+	//     implementations must not silently re-resolve or override req.
+	//   - On non-nil error, the returned StreamSession is nil and no goroutines/connections leak.
+	//   - Safe for concurrent use across independent dictations.
 	StartStream(ctx context.Context, req StreamParams) (StreamSession, StartMeta, error)
 }
 

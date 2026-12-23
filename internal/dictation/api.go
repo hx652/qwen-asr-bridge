@@ -104,12 +104,31 @@ func NewRunner(streamer asr.Streamer, resolver ParamResolver) *Runner {
 }
 
 // Start validates opts (rejecting unsafe combinations like EmitSentence + ProfileLemonade),
-// resolves upstream model parameters, and immediately returns an active Session handle
-// whose bounded audio channel accepts audio chunks while upstream initializes asynchronously.
+// resolves upstream model parameters synchronously via resolver.BuildStreamParams, and
+// immediately returns an active Session handle whose bounded audio channel accepts audio
+// chunks while upstream StartStream runs asynchronously with opts.StartTimeout.
 //
-// Ownership:
-//   - Callers must eventually call Commit (normal end) or Cancel (abort), and Wait to collect results.
-//   - If ctx is canceled, the session aborts upstream work without delivering partial text.
+// Guarantees:
+//   - Validation or model resolution failures are returned synchronously from Start (never calling Sink).
+//   - Upstream dial/init failures are reported via Wait() (and cause subsequent PushAudio calls to return ErrInputClosed).
+//   - ctx governs the entire dictation lifetime; canceling ctx aborts upstream work and exits Wait() promptly.
+//   - StartTimeout applies ONLY to the upstream StartStream call; once StartStream returns, StartTimeout is released.
+//   - FinishTimeout starts when Commit() has been called and all buffered audio chunks have been written to upstream,
+//     governing FinishInput plus waiting for StreamFinished and final Sink delivery.
+//   - Profile x EmitMode delivery sequences:
+//     * ProfileLemonade + EmitFinal:
+//         - non-empty final text: exactly one Deliver(Delivery{Kind: DeliveryText, Text: joined, IsFinal: true})
+//         - empty final text:     exactly one Deliver(Delivery{Kind: DeliveryEmptyFinal, IsFinal: true})
+//     * ProfileLlamaCpp + EmitFinal:
+//         - same Delivery sequence as above (whisrs adapter maps DeliveryText to delta+completed, DeliveryEmptyFinal to empty completed).
+//     * ProfileLlamaCpp + EmitSentence:
+//         - during recording: each non-empty FinalSegment triggers Deliver(Delivery{Kind: DeliveryText, Text: seg, IsFinal: false})
+//         - at finish: any buffered tail segments or final completion triggers one Deliver with IsFinal: true
+//           (DeliveryText if tail non-empty, else DeliveryEmptyFinal).
+//     * ProfileLemonade + EmitSentence: rejected synchronously with ErrInvalidOptions.
+//   - Sink.Deliver is always called sequentially from a single coordinator goroutine; if Sink.Deliver returns
+//     a non-nil error, the session immediately cancels upstream and surfaces that error from Wait().
+//   - Under EmitFinal, any error/cancellation/timeout before StreamFinished aborts without delivering partial text.
 func (r *Runner) Start(ctx context.Context, opts Options, sink Sink) (*Session, error) {
 	panic("not implemented: Runner.Start")
 }

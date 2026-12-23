@@ -58,6 +58,7 @@ func (c *Client) Transcribe(ctx context.Context, req asr.BatchRequest) (asr.Batc
 
 // Close stops background prewarming, closes any idle standby WebSocket connection,
 // and closes idle HTTP transport connections. Safe to call multiple times.
+// Subsequent calls to StartStream or Transcribe return asr.ErrClientClosed.
 func (c *Client) Close() error {
 	panic("not implemented: Client.Close")
 }

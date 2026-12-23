@@ -13,12 +13,30 @@ import (
 )
 
 // Handler serves all client-facing HTTP and WebSocket routes for whisrs:
-//   - GET  /healthz                  : lightweight readiness check (no auth, no upstream call)
+//   - GET  /healthz                  : 200 OK {"status":"ok"} (no auth, no upstream call)
 //   - GET  /v1/realtime              : streaming WS (default lemonade + configured emit mode;
 //                                      supports ?profile=lemonade|llamacpp&emit=final|sentence)
-//   - GET  /v1/realtime/lemonade     : streaming WS explicitly bound to lemonade + final
-//   - GET  /v1/realtime/llamacpp     : streaming WS explicitly bound to llamacpp + sentence (or ?emit=)
-//   - POST /v1/transcriptions        : synchronous multipart batch ASR (also /transcribe)
+//   - GET  /v1/realtime/lemonade     : streaming WS explicitly bound to lemonade + final (rejects incompatible query)
+//   - GET  /v1/realtime/llamacpp     : streaming WS explicitly bound to llamacpp + sentence (allows ?emit=final|sentence)
+//   - POST /v1/transcriptions        : synchronous multipart batch ASR (also /transcribe; trailing slash stripped)
+//
+// Streaming wire protocol (whisrs v0.3.0):
+//   - Client sends: session.update (carries session.model), input_audio_buffer.append (base64 PCM),
+//     input_audio_buffer.commit (triggers dictation.Session.Commit).
+//   - Server sends:
+//     * lemonade + DeliveryText(IsFinal=true):  {"type":"conversation.item.input_audio_transcription.completed","item_id":"...","transcript":"..."}
+//     * lemonade + DeliveryEmptyFinal:          {"type":"input_audio_buffer.cleared"}
+//     * llamacpp + DeliveryText(IsFinal=false): {"type":"conversation.item.input_audio_transcription.delta","item_id":"...","delta":"..."}
+//     * llamacpp + DeliveryText(IsFinal=true):  delta (if Text!="") followed by {"type":"conversation.item.input_audio_transcription.completed","item_id":"...","transcript":""}
+//     * llamacpp + DeliveryEmptyFinal:          {"type":"conversation.item.input_audio_transcription.completed","item_id":"...","transcript":""}
+//     * terminal error:                         {"type":"error","error":{"type":"server_error","message":"..."}}
+//
+// Batch wire protocol (whisrs [asr-sidecar]):
+//   - Multipart fields: file (required, bounded by cfg.Batch.MaxAudioBytes), model (required), language (optional), hotwords (optional).
+//   - Success: HTTP 200 {"text":"..."} (empty string on silence).
+//   - Error mapping: 400 (bad multipart / ErrUnknownModel / ErrEntryMismatch / ErrInvalidConfig),
+//     401 (bad entry auth), 413 (audio exceeds MaxAudioBytes), 429 (ErrUpstreamRateLimit),
+//     502 (ErrUpstreamAuth / ErrUpstreamProtocol), 503 (ErrUpstreamUnavailable), 504 (deadline exceeded).
 //
 // Authentication:
 //   - If cfg.Server.APIKey is non-empty, all ASR routes require "Authorization: Bearer <key>"
