@@ -159,12 +159,18 @@ type nativeParams struct {
 }
 
 type nativeResponse struct {
+	Code     string `json:"code"`
+	Sentence *struct {
+		Text string `json:"text"`
+	} `json:"sentence"`
 	Output *struct {
+		Text     string `json:"text"`
+		Sentence *struct {
+			Text string `json:"text"`
+		} `json:"sentence"`
 		Choices []struct {
 			Message struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
+				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 	} `json:"output"`
@@ -232,14 +238,45 @@ func (c *Client) transcribeNative(parentCtx, reqCtx context.Context, req asr.Bat
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return asr.BatchResult{}, fmt.Errorf("%w: invalid native batch JSON: %v", asr.ErrUpstreamProtocol, err)
 	}
-	if parsed.Output == nil || len(parsed.Output.Choices) == 0 {
-		return asr.BatchResult{}, fmt.Errorf("%w: native batch response missing choices", asr.ErrUpstreamProtocol)
-	}
-	content := parsed.Output.Choices[0].Message.Content
-	if len(content) == 0 {
+	if parsed.Code == noWordsMarker {
 		return asr.BatchResult{Text: ""}, nil
 	}
-	return asr.BatchResult{Text: content[0].Text}, nil
+	switch {
+	case parsed.Sentence != nil && parsed.Sentence.Text != "":
+		return asr.BatchResult{Text: parsed.Sentence.Text}, nil
+	case parsed.Output != nil && parsed.Output.Sentence != nil && parsed.Output.Sentence.Text != "":
+		return asr.BatchResult{Text: parsed.Output.Sentence.Text}, nil
+	case parsed.Output != nil && parsed.Output.Text != "":
+		return asr.BatchResult{Text: parsed.Output.Text}, nil
+	case parsed.Output != nil && len(parsed.Output.Choices) > 0:
+		return asr.BatchResult{Text: extractFlexibleContent(parsed.Output.Choices[0].Message.Content)}, nil
+	case parsed.Output != nil || parsed.Sentence != nil:
+		return asr.BatchResult{Text: ""}, nil
+	default:
+		return asr.BatchResult{}, fmt.Errorf("%w: native batch response missing output", asr.ErrUpstreamProtocol)
+	}
+}
+
+func extractFlexibleContent(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(trimmed, &parts); err == nil {
+		var sb strings.Builder
+		for _, p := range parts {
+			sb.WriteString(p.Text)
+		}
+		return sb.String()
+	}
+	return ""
 }
 
 type compatRequest struct {
