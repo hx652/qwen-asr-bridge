@@ -1,0 +1,348 @@
+package aliyun
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"qwen-asr-bridge/internal/asr"
+	"qwen-asr-bridge/internal/config"
+)
+
+const (
+	nativeBatchPath = "/api/v1/services/aigc/multimodal-generation/generation"
+	compatBatchPath = "/compatible-mode/v1/chat/completions"
+
+	noWordsMarker = "ASR_RESPONSE_HAVE_NO_WORDS"
+)
+
+// Transcribe executes a stateless synchronous ASR request against the Native or
+// Compat HTTP endpoint determined by the configured model catalog.
+//
+// Guarantees:
+//   - Native HTTP 400 with "ASR_RESPONSE_HAVE_NO_WORDS" in message is normalized to
+//     BatchResult{Text: ""}, nil (silent success).
+//   - Upstream 401/403, 429, and 502/503/504 are mapped to asr.ErrUpstreamAuth,
+//     asr.ErrUpstreamRateLimit, and asr.ErrUpstreamUnavailable respectively.
+func (c *Client) Transcribe(ctx context.Context, req asr.BatchRequest) (asr.BatchResult, error) {
+	if c.isClosed() {
+		return asr.BatchResult{}, asr.ErrClientClosed
+	}
+
+	// Input validation and model catalog lookup.
+	if len(req.Audio) == 0 {
+		return asr.BatchResult{}, fmt.Errorf("%w: empty audio payload", asr.ErrInvalidConfig)
+	}
+	modelCfg, err := c.state.cfg.ResolveModel(req.Model, asr.EntryBatch)
+	if err != nil {
+		return asr.BatchResult{}, err
+	}
+
+	reqCtx, cancel := withOptionalTimeout(ctx, c.state.cfg.Upstream.BatchTimeout)
+	defer cancel()
+
+	switch modelCfg.Protocol {
+	case asr.ProtocolNative:
+		return c.transcribeNative(ctx, reqCtx, req, modelCfg)
+	case asr.ProtocolCompat:
+		return c.transcribeCompat(ctx, reqCtx, req, modelCfg)
+	default:
+		return asr.BatchResult{}, fmt.Errorf("%w: unsupported batch protocol %q", asr.ErrInvalidConfig, modelCfg.Protocol)
+	}
+}
+
+type batchASROptions struct {
+	Language      string         `json:"language,omitempty"`
+	LanguageHints []string       `json:"language_hints,omitempty"`
+	EnableITN     *bool          `json:"enable_itn,omitempty"`
+	Vocabulary    map[string]int `json:"vocabulary,omitempty"`
+}
+
+func buildBatchASROptions(req asr.BatchRequest, modelCfg config.ModelConfig) *batchASROptions {
+	lang := req.Language
+	if lang == "" {
+		lang = modelCfg.Language
+	}
+	opts := &batchASROptions{
+		Language:  lang,
+		EnableITN: modelCfg.EnableITN,
+	}
+	if len(modelCfg.LanguageHints) > 0 {
+		opts.LanguageHints = modelCfg.LanguageHints
+	}
+	if len(modelCfg.Vocabulary) > 0 {
+		opts.Vocabulary = modelCfg.Vocabulary
+	}
+	if opts.Language == "" && len(opts.LanguageHints) == 0 && opts.EnableITN == nil && len(opts.Vocabulary) == 0 {
+		return nil
+	}
+	return opts
+}
+
+func batchSystemText(req asr.BatchRequest, modelCfg config.ModelConfig) string {
+	if req.Hotwords != "" {
+		return req.Hotwords
+	}
+	return modelCfg.Prompt
+}
+
+func buildAudioDataURI(contentType string, audio []byte) string {
+	mime := strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0])
+	if mime == "" {
+		mime = "audio/wav"
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(audio)
+}
+
+type nativeRequest struct {
+	Model      string           `json:"model"`
+	Input      nativeInput      `json:"input"`
+	Parameters *nativeParams    `json:"parameters,omitempty"`
+}
+
+type nativeInput struct {
+	Messages []nativeMessage `json:"messages"`
+}
+
+type nativeMessage struct {
+	Role    string              `json:"role"`
+	Content []nativeContentItem `json:"content"`
+}
+
+type nativeContentItem struct {
+	Text  string `json:"text,omitempty"`
+	Audio string `json:"audio,omitempty"`
+}
+
+type nativeParams struct {
+	ASROptions *batchASROptions `json:"asr_options,omitempty"`
+}
+
+type nativeResponse struct {
+	Output *struct {
+		Choices []struct {
+			Message struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	} `json:"output"`
+}
+
+func (c *Client) transcribeNative(parentCtx, reqCtx context.Context, req asr.BatchRequest, modelCfg config.ModelConfig) (asr.BatchResult, error) {
+	endpoint, err := joinEndpointURL(c.state.cfg.Upstream.BaseHTTP, nativeBatchPath)
+	if err != nil {
+		return asr.BatchResult{}, err
+	}
+
+	var messages []nativeMessage
+	if sys := batchSystemText(req, modelCfg); sys != "" {
+		messages = append(messages, nativeMessage{
+			Role:    "system",
+			Content: []nativeContentItem{{Text: sys}},
+		})
+	}
+	messages = append(messages, nativeMessage{
+		Role:    "user",
+		Content: []nativeContentItem{{Audio: buildAudioDataURI(req.ContentType, req.Audio)}},
+	})
+
+	payload := nativeRequest{
+		Model: req.Model,
+		Input: nativeInput{Messages: messages},
+	}
+	if opts := buildBatchASROptions(req, modelCfg); opts != nil {
+		payload.Parameters = &nativeParams{ASROptions: opts}
+	}
+
+	status, respBody, err := c.doBatchJSONPost(parentCtx, reqCtx, endpoint, payload)
+	if err != nil {
+		return asr.BatchResult{}, err
+	}
+
+	// DashScope returns HTTP 400 with ASR_RESPONSE_HAVE_NO_WORDS for silence / no speech.
+	if status == http.StatusBadRequest && containsNoWordsMessage(respBody) {
+		return asr.BatchResult{Text: ""}, nil
+	}
+	if status < 200 || status >= 300 {
+		return asr.BatchResult{}, classifyHTTPStatus(status, extractHTTPErrorMessage(respBody))
+	}
+
+	var parsed nativeResponse
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return asr.BatchResult{}, fmt.Errorf("%w: invalid native batch JSON: %v", asr.ErrUpstreamProtocol, err)
+	}
+	if parsed.Output == nil || len(parsed.Output.Choices) == 0 {
+		return asr.BatchResult{}, fmt.Errorf("%w: native batch response missing choices", asr.ErrUpstreamProtocol)
+	}
+	content := parsed.Output.Choices[0].Message.Content
+	if len(content) == 0 {
+		return asr.BatchResult{Text: ""}, nil
+	}
+	return asr.BatchResult{Text: content[0].Text}, nil
+}
+
+type compatRequest struct {
+	Model      string           `json:"model"`
+	Messages   []compatMessage  `json:"messages"`
+	Stream     bool             `json:"stream"`
+	ASROptions *batchASROptions `json:"asr_options,omitempty"`
+}
+
+type compatMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type compatContentPart struct {
+	Type       string            `json:"type"`
+	InputAudio *compatInputAudio `json:"input_audio,omitempty"`
+}
+
+type compatInputAudio struct {
+	Data string `json:"data"`
+}
+
+type compatResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+}
+
+func (c *Client) transcribeCompat(parentCtx, reqCtx context.Context, req asr.BatchRequest, modelCfg config.ModelConfig) (asr.BatchResult, error) {
+	endpoint, err := joinEndpointURL(c.state.cfg.Upstream.BaseHTTP, compatBatchPath)
+	if err != nil {
+		return asr.BatchResult{}, err
+	}
+
+	var messages []compatMessage
+	if sys := batchSystemText(req, modelCfg); sys != "" {
+		messages = append(messages, compatMessage{
+			Role:    "system",
+			Content: sys,
+		})
+	}
+	messages = append(messages, compatMessage{
+		Role: "user",
+		Content: []compatContentPart{
+			{
+				Type: "input_audio",
+				InputAudio: &compatInputAudio{
+					Data: buildAudioDataURI(req.ContentType, req.Audio),
+				},
+			},
+		},
+	})
+
+	payload := compatRequest{
+		Model:      req.Model,
+		Messages:   messages,
+		Stream:     false,
+		ASROptions: buildBatchASROptions(req, modelCfg),
+	}
+
+	status, respBody, err := c.doBatchJSONPost(parentCtx, reqCtx, endpoint, payload)
+	if err != nil {
+		return asr.BatchResult{}, err
+	}
+	if status < 200 || status >= 300 {
+		return asr.BatchResult{}, classifyHTTPStatus(status, extractHTTPErrorMessage(respBody))
+	}
+
+	var parsed compatResponse
+	if err := json.Unmarshal(respBody, &parsed); err != nil {
+		return asr.BatchResult{}, fmt.Errorf("%w: invalid compat batch JSON: %v", asr.ErrUpstreamProtocol, err)
+	}
+	if len(parsed.Choices) == 0 {
+		return asr.BatchResult{}, fmt.Errorf("%w: compat batch response missing choices", asr.ErrUpstreamProtocol)
+	}
+	return asr.BatchResult{Text: parsed.Choices[0].Message.Content}, nil
+}
+
+func (c *Client) doBatchJSONPost(parentCtx, reqCtx context.Context, endpoint string, body any) (int, []byte, error) {
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: marshal batch request: %v", asr.ErrInvalidConfig, err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: build batch request: %v", asr.ErrInvalidConfig, err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if c.state.cfg.Upstream.APIKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.state.cfg.Upstream.APIKey)
+	}
+
+	resp, err := c.state.httpClient.Do(httpReq)
+	if err != nil {
+		if parentCtx.Err() != nil {
+			return 0, nil, parentCtx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return 0, nil, fmt.Errorf("%w: batch request timeout: %v", asr.ErrUpstreamUnavailable, err)
+		}
+		return 0, nil, fmt.Errorf("%w: batch request failed: %v", asr.ErrUpstreamUnavailable, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxWSMessageBytes))
+	if err != nil {
+		if parentCtx.Err() != nil {
+			return 0, nil, parentCtx.Err()
+		}
+		return 0, nil, fmt.Errorf("%w: read batch response: %v", asr.ErrUpstreamUnavailable, err)
+	}
+	return resp.StatusCode, respBody, nil
+}
+
+type upstreamErrorEnvelope struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Error   *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func extractHTTPErrorMessage(body []byte) string {
+	var env upstreamErrorEnvelope
+	if err := json.Unmarshal(body, &env); err == nil {
+		if env.Message != "" {
+			if env.Code != "" {
+				return env.Code + ": " + env.Message
+			}
+			return env.Message
+		}
+		if env.Error != nil && env.Error.Message != "" {
+			if env.Error.Code != "" {
+				return env.Error.Code + ": " + env.Error.Message
+			}
+			return env.Error.Message
+		}
+	}
+	return strings.TrimSpace(string(body))
+}
+
+func containsNoWordsMessage(body []byte) bool {
+	var env upstreamErrorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return false
+	}
+	if strings.Contains(env.Message, noWordsMarker) {
+		return true
+	}
+	if env.Error != nil && strings.Contains(env.Error.Message, noWordsMarker) {
+		return true
+	}
+	return false
+}
