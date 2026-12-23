@@ -1,0 +1,19 @@
+services:
+  qwen-asr-bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: qwen-asr-bridge:latest
+    container_name: qwen-asr-bridge
+    restart: unless-stopped
+    read_only: true
+    ports:
+      # Bind 0.0.0.0:8080 for LAN access; change to 127.0.0.1:8080 for local-only use.
+      - "0.0.0.0:8080:8080"
+    environment:
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:?DASHSCOPE_API_KEY is required}"
+      # Optional: set to enforce Bearer authentication on LAN requests.
+      BRIDGE_API_KEY: "${BRIDGE_API_KEY:-}"
+      CONFIG_PATH: "/etc/qwen-asr-bridge/config.toml"
+    volumes:
+      - ./config.toml:/etc/qwen-asr-bridge/config.toml:ro

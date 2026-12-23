@@ -1,0 +1,86 @@
+# qwen-asr-bridge configuration example
+# Copy to docker/config.toml before starting via docker compose.
+
+[server]
+listen_addr = "0.0.0.0:8080"
+# Leave empty to disable entry auth, or set here / via BRIDGE_API_KEY env var.
+api_key = ""
+shutdown_timeout = "10s"
+
+[upstream]
+base_http = "https://maas.qianwenaiapi.com"
+base_ws = "wss://maas.qianwenaiapi.com"
+# Recommended: pass API key via DASHSCOPE_API_KEY (or QWEN_API_KEY) env var.
+api_key = ""
+api_key_env = "DASHSCOPE_API_KEY"
+dial_timeout = "5s"
+init_timeout = "5s"
+finish_timeout = "15s"
+batch_timeout = "60s"
+
+[streaming]
+# "final" (default, recommended with lemonade) or "sentence" (only with llamacpp)
+default_emit_mode = "final"
+audio_buffer_chunks = 80
+max_concurrent = 8
+
+[prewarm]
+# "follow" (default: follows most recently used streaming model), "fixed", or "off"
+mode = "follow"
+model = "qwen3-asr-flash-realtime"
+idle_ttl = "180s"
+ping_interval = "20s"
+# false = shallow WS handshake prewarm; true = also pre-send session.update for realtime
+deep_realtime_init = false
+
+[batch]
+max_audio_bytes = 26214400 # 25 MiB
+
+[logging]
+level = "info" # debug | info | warn | error
+
+# ---------------------------------------------------------------------------
+# Per-model native parameter overrides (built-in models already have protocol
+# bindings; override only the native parameters you need).
+#
+# Built-in streaming models:
+#   - qwen3-asr-flash-realtime            (realtime)
+#   - qwen-audio-3.1-asr-flash-streaming  (inference)
+#   - qwen-audio-3.1-asr-flash-message    (inference)
+#   - fun-asr-realtime                    (inference)
+#   - paraformer-realtime-v2              (inference)
+#
+# Built-in batch models:
+#   - qwen-audio-3.1-asr-flash            (native)
+#   - fun-asr-flash-2026-06-15            (native)
+#   - qwen-audio-3.0-asr-flash            (native)
+#   - qwen3-asr-flash                     (compat)
+# ---------------------------------------------------------------------------
+
+[models."qwen3-asr-flash-realtime"]
+# Leave language empty for automatic multilingual detection (recommended for zh/en mix).
+language = ""
+# corpus_text is verified effective for domain vocabulary (exact casing).
+corpus_text = "whisrs, DashScope, Linux"
+# turn_detection: "" (upstream default server_vad) | "server_vad" | "manual"
+turn_detection = "server_vad"
+vad_threshold = 0.2
+vad_silence_duration_ms = 800
+
+[models."qwen-audio-3.1-asr-flash-streaming"]
+language_hints = ["zh", "en"]
+enable_itn = true
+max_sentence_silence_ms = 800
+# [models."qwen-audio-3.1-asr-flash-streaming".vocabulary]
+# DashScope = 4
+# whisrs = 4
+
+[models."qwen-audio-3.1-asr-flash"]
+language_hints = ["zh", "en"]
+enable_itn = true
+prompt = ""
+
+# Example: registering a future Qwen snapshot model without recompiling
+# [models."qwen3-asr-flash-realtime-2026-12-01"]
+# protocol = "realtime"
+# corpus_text = "whisrs, DashScope"

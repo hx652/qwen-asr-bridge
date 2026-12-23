@@ -5,3 +5,4 @@
 coverage.txt
 .env
 config.local.toml
+docker/config.toml
