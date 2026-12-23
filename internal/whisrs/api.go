@@ -23,6 +23,7 @@ import (
 //   - Client sends: session.update (carries session.model), input_audio_buffer.append (base64 PCM),
 //     input_audio_buffer.commit (triggers dictation.Session.Commit).
 //   - Server sends:
+//     * after valid session.update:             {"type":"session.updated"}
 //     * lemonade + DeliveryText(IsFinal=true):  {"type":"conversation.item.input_audio_transcription.completed","item_id":"...","transcript":"..."}
 //     * lemonade + DeliveryEmptyFinal:          {"type":"input_audio_buffer.cleared"}
 //     * llamacpp + DeliveryText(IsFinal=false): {"type":"conversation.item.input_audio_transcription.delta","item_id":"...","delta":"..."}
