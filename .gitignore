@@ -4,5 +4,6 @@
 *.test
 coverage.txt
 .env
+docker/.env
 config.local.toml
 docker/config.toml

@@ -7,9 +7,20 @@ services:
     container_name: qwen-asr-bridge
     restart: unless-stopped
     read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 1
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     ports:
-      # Bind 0.0.0.0:8080 for LAN access; change to 127.0.0.1:8080 for local-only use.
-      - "0.0.0.0:8080:8080"
+      # Default host port 8082 avoids colliding with openwhispr-asr-proxy on 8080.
+      - "0.0.0.0:${BRIDGE_PORT:-8082}:8080"
     environment:
       DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:?DASHSCOPE_API_KEY is required}"
       # Optional: set to enforce Bearer authentication on LAN requests.
