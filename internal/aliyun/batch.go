@@ -100,10 +100,36 @@ func buildAudioDataURI(contentType string, audio []byte) string {
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(audio)
 }
 
+func detectAudioFormat(filename, contentType string) string {
+	mime := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+	switch mime {
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return "wav"
+	case "audio/ogg", "audio/opus":
+		return "ogg"
+	case "audio/mpeg", "audio/mp3":
+		return "mp3"
+	case "audio/flac":
+		return "flac"
+	case "audio/mp4", "audio/m4a", "audio/aac":
+		return "m4a"
+	case "audio/webm":
+		return "webm"
+	}
+	lower := strings.ToLower(strings.TrimSpace(filename))
+	if idx := strings.LastIndex(lower, "."); idx >= 0 && idx+1 < len(lower) {
+		switch ext := lower[idx+1:]; ext {
+		case "wav", "ogg", "opus", "mp3", "flac", "m4a", "webm", "pcm":
+			return ext
+		}
+	}
+	return "wav"
+}
+
 type nativeRequest struct {
-	Model      string           `json:"model"`
-	Input      nativeInput      `json:"input"`
-	Parameters *nativeParams    `json:"parameters,omitempty"`
+	Model      string       `json:"model"`
+	Input      nativeInput  `json:"input"`
+	Parameters nativeParams `json:"parameters"`
 }
 
 type nativeInput struct {
@@ -116,12 +142,20 @@ type nativeMessage struct {
 }
 
 type nativeContentItem struct {
-	Text  string `json:"text,omitempty"`
-	Audio string `json:"audio,omitempty"`
+	Type       string            `json:"type"`
+	Text       string            `json:"text,omitempty"`
+	InputAudio *nativeInputAudio `json:"input_audio,omitempty"`
+}
+
+type nativeInputAudio struct {
+	Data string `json:"data"`
 }
 
 type nativeParams struct {
-	ASROptions *batchASROptions `json:"asr_options,omitempty"`
+	Format        string         `json:"format"`
+	EnableITN     *bool          `json:"enable_itn,omitempty"`
+	LanguageHints []string       `json:"language_hints,omitempty"`
+	Vocabulary    map[string]int `json:"vocabulary,omitempty"`
 }
 
 type nativeResponse struct {
@@ -143,23 +177,42 @@ func (c *Client) transcribeNative(parentCtx, reqCtx context.Context, req asr.Bat
 	}
 
 	var messages []nativeMessage
-	if sys := batchSystemText(req, modelCfg); sys != "" {
+	if prompt := strings.TrimSpace(batchSystemText(req, modelCfg)); prompt != "" {
 		messages = append(messages, nativeMessage{
-			Role:    "system",
-			Content: []nativeContentItem{{Text: sys}},
+			Role:    "user",
+			Content: []nativeContentItem{{Type: "input_text", Text: prompt}},
 		})
 	}
 	messages = append(messages, nativeMessage{
-		Role:    "user",
-		Content: []nativeContentItem{{Audio: buildAudioDataURI(req.ContentType, req.Audio)}},
+		Role: "user",
+		Content: []nativeContentItem{{
+			Type:       "input_audio",
+			InputAudio: &nativeInputAudio{Data: buildAudioDataURI(req.ContentType, req.Audio)},
+		}},
 	})
 
-	payload := nativeRequest{
-		Model: req.Model,
-		Input: nativeInput{Messages: messages},
+	var langHints []string
+	if req.Language != "" {
+		langHints = []string{req.Language}
+	} else if len(modelCfg.LanguageHints) > 0 {
+		langHints = modelCfg.LanguageHints
+	} else if modelCfg.Language != "" {
+		langHints = []string{modelCfg.Language}
 	}
-	if opts := buildBatchASROptions(req, modelCfg); opts != nil {
-		payload.Parameters = &nativeParams{ASROptions: opts}
+
+	params := nativeParams{
+		Format:        detectAudioFormat(req.Filename, req.ContentType),
+		EnableITN:     modelCfg.EnableITN,
+		LanguageHints: langHints,
+	}
+	if len(modelCfg.Vocabulary) > 0 {
+		params.Vocabulary = modelCfg.Vocabulary
+	}
+
+	payload := nativeRequest{
+		Model:      req.Model,
+		Input:      nativeInput{Messages: messages},
+		Parameters: params,
 	}
 
 	status, respBody, err := c.doBatchJSONPost(parentCtx, reqCtx, endpoint, payload)
