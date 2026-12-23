@@ -101,7 +101,7 @@ type ModelConfig struct {
 // Default returns a validated baseline Config populated with built-in Qwen ASR
 // models and sensible defaults (without requiring a config file on disk).
 func Default() *Config {
-	panic("not implemented: config.Default")
+	return defaultConfig()
 }
 
 // Load reads a TOML file at path (if path is empty, starts from defaults only),
@@ -113,17 +113,17 @@ func Default() *Config {
 //   - Custom models must explicitly declare a valid Protocol; Entry is derived from Protocol.
 //   - Returns ErrConfigNotFound if a non-empty path does not exist, or ErrConfigInvalid on validation failure.
 func Load(path string) (*Config, error) {
-	panic("not implemented: config.Load")
+	return loadConfig(path)
 }
 
 // ResolveModel looks up model in the catalog and verifies it matches expectedEntry.
 // Returns asr.ErrUnknownModel if not registered, or asr.ErrEntryMismatch if Entry differs.
 func (c *Config) ResolveModel(model string, expectedEntry asr.EntryKind) (ModelConfig, error) {
-	panic("not implemented: Config.ResolveModel")
+	return c.resolveModel(model, expectedEntry)
 }
 
 // BuildStreamParams resolves model as a streaming model and constructs an
 // immutable asr.StreamParams snapshot from its configured native parameters.
 func (c *Config) BuildStreamParams(model string) (asr.StreamParams, error) {
-	panic("not implemented: Config.BuildStreamParams")
+	return c.buildStreamParams(model)
 }
