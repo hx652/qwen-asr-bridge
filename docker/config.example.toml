@@ -70,7 +70,8 @@ vad_silence_duration_ms = 800
 [models."qwen-audio-3.1-asr-flash-streaming"]
 language_hints = ["zh", "en"]
 enable_itn = true
-max_sentence_silence_ms = 800
+# Omit max_sentence_silence_ms to use the model's native default segmentation.
+# max_sentence_silence_ms = 2000
 # [models."qwen-audio-3.1-asr-flash-streaming".vocabulary]
 # DashScope = 4
 # whisrs = 4
