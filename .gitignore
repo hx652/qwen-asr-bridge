@@ -1,0 +1,7 @@
+/bin/
+/qwen-asr-bridge
+*.out
+*.test
+coverage.txt
+.env
+config.local.toml
